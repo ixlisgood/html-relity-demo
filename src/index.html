@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Dual-Fist Telekinesis Workspace</title>
+    <style>
+        body { margin:0; overflow:hidden; background:#050508; font-family:monospace; user-select:none; }
+        #canvas-container { width:100vw; height:100vh; }
+        /* Webcam is hidden from view but kept in DOM for tracking */
+        #webcam { display: none; }
+        #hud {
+            position:absolute; top:15px; left:50%; transform:translateX(-50%);
+            background:rgba(5,5,10,0.9); border:2px solid #00ffcc;
+            padding:12px 25px; border-radius:20px; color:#00ffcc;
+            font-size:13px; font-weight:bold; pointer-events:none; z-index:10;
+            text-align:center; box-shadow:0 0 15px rgba(0,255,200,0.2);
+        }
+        .tele-indicator {
+            position:absolute; top:68px; padding:5px 16px; border-radius:10px; 
+            font-size:11px; font-weight:bold; pointer-events:none; z-index:10;
+            opacity:0; transition:opacity 0.15s;
+        }
+        #left-indicator { left:calc(50% - 160px); background:rgba(0,255,200,0.15); border:1px solid #00ffcc; color:#00ffcc; }
+        #right-indicator { left:calc(50% + 20px); background:rgba(255,0,102,0.15); border:1px solid #ff0066; color:#ff0066; }
+        .tele-indicator.on { opacity:1; }
+        
+        #reset-btn {
+            position:absolute; top:15px; right:20px;
+            background:rgba(255,30,90,0.2); border:2px solid #ff1e5a;
+            color:#fff; padding:12px 24px; border-radius:6px;
+            cursor:pointer; font-weight:bold; font-size:12px; z-index:100;
+            transition:all 0.2s; box-shadow:0 0 10px rgba(255,30,90,0.2);
+        }
+        #reset-btn:hover { background:rgba(255,30,90,0.6); transform:scale(1.05); box-shadow:0 0 15px rgba(255,30,90,0.5); }
+        #loading {
+            position:absolute; top:50%; left:50%; transform:translate(-50%,-50%);
+            color:#fff; font-size:14px; background:#0a0a14; border:2px solid #ff1e5a;
+            padding:25px; border-radius:8px; pointer-events:none; z-index:20;
+            text-align:left; max-width:500px; line-height:1.6;
+        }
+    </style>
+</head>
+<body>
+<button id="reset-btn">🔄 RESET WORKSPACE</button>
+<div id="hud">✊ LEFT FIST = REMOTE HOVER &nbsp;|&nbsp; ✊ RIGHT FIST = PULL TO PALM</div>
+<div id="left-indicator" class="tele-indicator">🔮 LEFT HOVER ACTIVE</div>
+<div id="right-indicator" class="tele-indicator">🧲 RIGHT PULL ACTIVE</div>
+<div id="loading">📡 INITIALIZING...</div>
+<video id="webcam" autoplay playsinline muted></video>
+<div id="canvas-container"></div>
+
+<script type="module">
+import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/vision_bundle.mjs";
+
+// ─── globals ────────────────────────────────────────────────────────────────
+let scene, camera, renderer, handLandmarker, video;
+let lastVideoTime = -1, lastFrameTime = performance.now();
+
+const leftJointMeshes  = [], rightJointMeshes  = [];
+const leftBoneLines    = [], rightBoneLines    = [];
+let   leftForearmMesh,       rightForearmMesh;
+const leftArmAnchor  = new THREE.Vector3(-0.9, 0.4, 2.8);
+const rightArmAnchor = new THREE.Vector3( 0.9, 0.4, 2.8);
+
+const physicsItems = [], shardItems = [];
+let monitorMesh, screenTexture, htmlVideoElement, canvasProxy, ctxProxy, useMatrixFallback = false;
+
+// Dual Telekinesis Visual Effects
+let teleBeamLeft, teleGlowRingLeft, teleRingMatLeft;
+let teleBeamRight, teleGlowRingRight, teleRingMatRight;
+const leftParticles = [], rightParticles = [];
+
+let leftIndicatorEl, rightIndicatorEl;
+
+// ─── hand state ─────────────────────────────────────────────────────────────
+const handState = {
+    Left: {
+        prevPalm:    new THREE.Vector3(),
+        velocity:    new THREE.Vector3(),
+        teleTarget:  null,
+        teleActive:  false,
+        isFist:      false
+    },
+    Right:{
+        prevPalm:    new THREE.Vector3(),
+        velocity:    new THREE.Vector3(),
+        teleTarget:  null,   
+        teleActive:  false,
+        isFist:      false
+    }
+};
+
+const BONE_CONNECTIONS = [
+    [0,1],[1,2],[2,3],[3,4],
+    [0,5],[5,6],[6,7],[7,8],
+    [9,10],[10,11],[11,12],
+    [13,14],[14,15],[15,16],
+    [0,17],[17,18],[18,19],[19,20],
+    [5,9],[9,13],[13,17],
+];
+
+const SHATTER_VEL       = 3.5;
+const DESK_Y            = 1.2;
+const TELE_REACH        = 10.0;   
+const LERP_SPEED_HOVER  = 0.10;  // Smooth floating suspension for left hand
+const LERP_SPEED_PULL   = 0.22;  // Snappy snap-to-hand acceleration for right hand
+const FIST_CURL_DIST    = 0.38;
+
+// ─── init ────────────────────────────────────────────────────────────────────
+async function init() {
+    video            = document.getElementById('webcam');
+    leftIndicatorEl  = document.getElementById('left-indicator');
+    rightIndicatorEl = document.getElementById('right-indicator');
+    setupThree();
+    buildEnvironment();
+    buildTeleEffects();
+    setupReset();
+
+    const loader = document.getElementById('loading');
+    try {
+        loader.innerText = "📡 Loading MediaPipe...";
+        await setupMediaPipe();
+    } catch(e) {
+        loader.innerHTML = `<b style="color:#ff1e5a">❌ CRASH</b><br>${e.message}`; return;
+    }
+    loader.innerText = "📡 Starting camera...";
+    if (!await startWebcam()) { loader.innerHTML = "<b style='color:#ff1e5a'>❌ NO CAMERA</b>"; return; }
+    loader.remove();
+    animate();
+}
+
+// ─── three.js setup ─────────────────────────────────────────────────────────
+function setupThree() {
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x030306);
+    camera = new THREE.PerspectiveCamera(50, innerWidth/innerHeight, 0.1, 100);
+    camera.position.set(0, 2.7, 3.2);
+    camera.lookAt(0, 1.4, -1.0);
+    renderer = new THREE.WebGLRenderer({ antialias:true });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.shadowMap.enabled = true;
+    document.getElementById('canvas-container').appendChild(renderer.domElement);
+    scene.add(new THREE.AmbientLight(0xffffff, 0.5));
+    const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+    sun.position.set(5,10,6); sun.castShadow = true; scene.add(sun);
+    window.addEventListener('resize', () => {
+        camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+        renderer.setSize(innerWidth, innerHeight);
+    });
+}
+
+// ─── build telekinesis VFX ───────────────────────────────────────────────────
+function buildTeleEffects() {
+    const beamGeo = new THREE.CylinderGeometry(0.005, 0.005, 1.0, 6);
+    beamGeo.translate(0, 0.5, 0); beamGeo.rotateX(Math.PI / 2);
+    const ringGeo = new THREE.TorusGeometry(0.18, 0.012, 8, 40);
+    const sparkGeo = new THREE.SphereGeometry(0.015, 6, 6);
+
+    // Left VFX (Cyan)
+    teleBeamLeft = new THREE.Mesh(beamGeo, new THREE.MeshBasicMaterial({ color:0x00ffcc, transparent:true, opacity:0.5 }));
+    teleRingMatLeft = new THREE.MeshBasicMaterial({ color:0x00ffcc, transparent:true, opacity:0.6 });
+    teleGlowRingLeft = new THREE.Mesh(ringGeo, teleRingMatLeft);
+    teleBeamLeft.visible = teleGlowRingLeft.visible = false;
+    scene.add(teleBeamLeft, teleGlowRingLeft);
+
+    // Right VFX (Magenta)
+    teleBeamRight = new THREE.Mesh(beamGeo, new THREE.MeshBasicMaterial({ color:0xff0066, transparent:true, opacity:0.5 }));
+    teleRingMatRight = new THREE.MeshBasicMaterial({ color:0xff0066, transparent:true, opacity:0.6 });
+    teleGlowRingRight = new THREE.Mesh(ringGeo, teleRingMatRight);
+    teleBeamRight.visible = teleGlowRingRight.visible = false;
+    scene.add(teleBeamRight, teleGlowRingRight);
+
+    for (let i = 0; i < 6; i++) {
+        const sl = new THREE.Mesh(sparkGeo, new THREE.MeshBasicMaterial({ color:0x00ffcc }));
+        sl.visible = false; scene.add(sl);
+        leftParticles.push({ mesh:sl, angle:(i/6)*Math.PI*2, radius:0.25, speed:1.5 });
+
+        const sr = new THREE.Mesh(sparkGeo, new THREE.MeshBasicMaterial({ color:0xff0066 }));
+        sr.visible = false; scene.add(sr);
+        rightParticles.push({ mesh:sr, angle:(i/6)*Math.PI*2, radius:0.25, speed:2.2 });
+    }
+}
+
+function registerPhysicsItem(mesh, name, color, yOff=0) {
+    mesh.name = name; mesh.castShadow = true; mesh.receiveShadow = true;
+    scene.add(mesh);
+    physicsItems.push({
+        mesh, velocity:new THREE.Vector3(),
+        isHeld:false, isTelekinetic:false, wasThrown:false,
+        baseHeight: DESK_Y + yOff, color, isDestroyed:false,
+    });
+}
+
+// ─── environment ────────────────────────────────────────────────────────────
+function buildEnvironment() {
+    const dg = new THREE.Group();
+    const top = new THREE.Mesh(new THREE.BoxGeometry(7.0,0.15,3.5), new THREE.MeshStandardMaterial({ color:0x22140e, roughness:0.6 }));
+    top.position.y = DESK_Y-0.075; top.receiveShadow = true; dg.add(top);
+    const lm = new THREE.MeshStandardMaterial({ color:0x111116 });
+    const lg = new THREE.BoxGeometry(0.15,DESK_Y,0.15);
+    [[-3.3,-1.6],[3.3,-1.6],[-3.3,1.6],[3.3,1.6]].forEach(([x,z]) => {
+        const l = new THREE.Mesh(lg,lm); l.position.set(x,DESK_Y/2-0.15,z); dg.add(l);
+    });
+    dg.position.set(0,0,-0.6); scene.add(dg);
+
+    const mkHand = (joints, lines, col) => {
+        const jg = new THREE.SphereGeometry(0.008,16,16);
+        const jm = new THREE.MeshStandardMaterial({ color:col, roughness:0.2, metalness:0.1 });
+        for (let i=0;i<21;i++) {
+            const s=new THREE.Mesh(jg,jm); s.visible=false; joints.push(s); scene.add(s);
+        }
+        const bg = new THREE.CylinderGeometry(0.002,0.002,1.0,8);
+        bg.translate(0,0.5,0); bg.rotateX(Math.PI/2);
+        const bm = new THREE.MeshStandardMaterial({ color:col, roughness:0.3 });
+        BONE_CONNECTIONS.forEach(() => {
+            const b=new THREE.Mesh(bg,bm); b.visible=false; lines.push(b); scene.add(b);
+        });
+    };
+    mkHand(leftJointMeshes,  leftBoneLines,  0x00ffcc);
+    mkHand(rightJointMeshes, rightBoneLines, 0xff0066);
+
+    const ag = new THREE.CylinderGeometry(0.012,0.022,1.0,12);
+    ag.translate(0,0.5,0); ag.rotateX(Math.PI/2);
+    leftForearmMesh  = new THREE.Mesh(ag, new THREE.MeshStandardMaterial({ color:0x181a20, roughness:0.6 }));
+    rightForearmMesh = new THREE.Mesh(ag, new THREE.MeshStandardMaterial({ color:0x181a20, roughness:0.6 }));
+    scene.add(leftForearmMesh); scene.add(rightForearmMesh);
+
+    canvasProxy = document.createElement('canvas'); canvasProxy.width=512; canvasProxy.height=288;
+    ctxProxy    = canvasProxy.getContext('2d');
+    htmlVideoElement        = document.createElement('video');
+    htmlVideoElement.src    = 'video.webm'; htmlVideoElement.loop=true; htmlVideoElement.muted=true; htmlVideoElement.playsInline=true;
+    screenTexture = new THREE.VideoTexture(htmlVideoElement);
+    htmlVideoElement.addEventListener('error', () => {
+        useMatrixFallback=true; screenTexture=new THREE.CanvasTexture(canvasProxy);
+        if(monitorMesh.children[1]) monitorMesh.children[1].material.map=screenTexture;
+    });
+    htmlVideoElement.play().catch(()=>{ useMatrixFallback=true; screenTexture=new THREE.CanvasTexture(canvasProxy); });
+
+    monitorMesh = new THREE.Group();
+    const st = new THREE.Mesh(new THREE.CylinderGeometry(0.04,0.04,0.8), new THREE.MeshStandardMaterial({ color:0x111115 }));
+    st.position.y=0.4; monitorMesh.add(st);
+    const scr = new THREE.Mesh(new THREE.BoxGeometry(3.0,1.6,0.08), new THREE.MeshStandardMaterial({ map:screenTexture, roughness:0.2 }));
+    scr.position.y=1.4; monitorMesh.add(scr);
+    monitorMesh.position.set(0,DESK_Y,-1.3); scene.add(monitorMesh);
+
+    // Spawning items
+    const pencil = new THREE.Group();
+    pencil.add(new THREE.Mesh(new THREE.CylinderGeometry(0.02,0.02,0.5,6), new THREE.MeshStandardMaterial({ color:0xffcc00 })));
+    pencil.rotation.x=Math.PI/2; pencil.position.set(-1.2,DESK_Y+0.02,0.3);
+    registerPhysicsItem(pencil,"Pencil",0xffcc00,0.02);
+
+    const hammer = new THREE.Group();
+    hammer.add(new THREE.Mesh(new THREE.CylinderGeometry(0.025,0.025,0.5,8), new THREE.MeshStandardMaterial({ color:0x7a4b1a })));
+    const hh = new THREE.Mesh(new THREE.BoxGeometry(0.2,0.1,0.1), new THREE.MeshStandardMaterial({ color:0x888888, metalness:0.7 }));
+    hh.position.set(0,0.05,-0.2); hammer.add(hh);
+    hammer.position.set(-0.7,DESK_Y+0.05,-0.2);
+    registerPhysicsItem(hammer,"Hammer",0x888888,0.05);
+
+    const shield = new THREE.Group();
+    shield.add(new THREE.Mesh(new THREE.CylinderGeometry(0.25,0.25,0.04,16), new THREE.MeshStandardMaterial({ color:0x0055ff, metalness:0.5 })));
+    shield.position.set(0.8,DESK_Y+0.02,-0.1);
+    registerPhysicsItem(shield,"Shield",0x0055ff,0.02);
+
+    const cg = new THREE.BoxGeometry(0.14,0.14,0.14);
+    const c1 = new THREE.Mesh(cg, new THREE.MeshStandardMaterial({ color:0x00ffcc, roughness:0.4 }));
+    c1.position.set(-1.1,DESK_Y+0.07,-0.3); registerPhysicsItem(c1,"Cube1",0x00ffcc,0.07);
+
+    const c2 = new THREE.Mesh(cg, new THREE.MeshStandardMaterial({ color:0xff0066, roughness:0.4 }));
+    c2.position.set(1.2,DESK_Y+0.07,0.2); registerPhysicsItem(c2,"Cube2",0xff0066,0.07);
+}
+
+// ─── engine helper logic ─────────────────────────────────────────────────────
+function updateBones(joints, lines) {
+    for (let i=0;i<BONE_CONNECTIONS.length;i++) {
+        const [a,b]=BONE_CONNECTIONS[i], s=joints[a], e=joints[b], l=lines[i];
+        if (s.visible && e.visible) {
+            l.visible=true; l.position.copy(s.position); l.lookAt(e.position);
+            l.scale.set(1,1,s.position.distanceTo(e.position));
+        } else { l.visible=false; }
+    }
+}
+
+function updateForearm(anchor, wrist, arm) {
+    if (!wrist.visible) { arm.visible=false; return; }
+    arm.visible=true; arm.position.copy(anchor); arm.lookAt(wrist.position);
+    arm.scale.set(1,1,anchor.distanceTo(wrist.position));
+}
+
+function shatter(item, vel) {
+    if (item.isDestroyed) return;
+    item.isDestroyed=true; item.mesh.visible=false;
+    const mat = new THREE.MeshStandardMaterial({ color:item.color, roughness:0.5 });
+    for (let i=0;i<12;i++) {
+        const m=new THREE.Mesh(new THREE.ConeGeometry(0.04,0.1,4),mat);
+        m.position.copy(item.mesh.position); scene.add(m);
+        shardItems.push({ mesh:m, lifespan:2.0, baseHeight:DESK_Y,
+            velocity:new THREE.Vector3(
+                (Math.random()-0.5)*4+vel.x*0.3,
+                Math.random()*3+Math.abs(vel.y)*0.3,
+                (Math.random()-0.5)*4+vel.z*0.3) });
+    }
+}
+
+function isFist(joints) {
+    if(!joints[0] || !joints[0].visible) return false;
+    const palm = joints[9].position;
+    const tips = [8, 12, 16, 20];
+    const curled = tips.filter(t => joints[t].position.distanceTo(palm) < FIST_CURL_DIST).length;
+    return curled >= 3;
+}
+
+const RESET_POS = {
+    Shield:[0.8,DESK_Y+0.02,-0.1], Hammer:[-0.7,DESK_Y+0.05,-0.2],
+    Pencil:[-1.2,DESK_Y+0.02,0.3], Cube1:[-1.1,DESK_Y+0.07,-0.3], Cube2:[1.2,DESK_Y+0.07,0.2],
+};
+
+function setupReset() {
+    document.getElementById('reset-btn').addEventListener('click', ()=>{
+        physicsItems.forEach(item => {
+            const p=RESET_POS[item.mesh.name]; if(p) item.mesh.position.set(...p);
+            item.mesh.rotation.set(0,0,0); item.velocity.set(0,0,0);
+            item.isHeld=false; item.isTelekinetic=false; item.wasThrown=false; item.mesh.visible=true; item.isDestroyed=false;
+        });
+        shardItems.forEach(s=>scene.remove(s.mesh)); shardItems.length=0;
+        handState.Left.teleTarget=null; handState.Left.teleActive=false;
+        handState.Right.teleTarget=null; handState.Right.teleActive=false;
+    });
+}
+
+async function setupMediaPipe() {
+    const v = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/wasm");
+    handLandmarker = await HandLandmarker.createFromOptions(v, {
+        baseOptions:{ modelAssetPath:"https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate:"GPU" },
+        runningMode:"VIDEO", numHands:2,
+    });
+}
+
+async function startWebcam() {
+    try {
+        const s=await navigator.mediaDevices.getUserMedia({ video:{width:640,height:480} });
+        video.srcObject=s; return new Promise(r=>{ video.onloadedmetadata=()=>video.play().then(()=>r(true)); });
+    } catch { return false; }
+}
+
+function lm2world(lm) {
+    return new THREE.Vector3((lm.x-0.5)*-5.2, Math.max(DESK_Y, (0.5-lm.y)*3.4+1.6), lm.z*-2.8+0.6);
+}
+
+// ─── LEFT HAND: Remote Telekinesis (Hover Object in Front via Fist) ───────────
+function processLeftHand(landmarks) {
+    const s = handState.Left;
+    for (let i=0;i<landmarks.length;i++) { leftJointMeshes[i].position.copy(lm2world(landmarks[i])); leftJointMeshes[i].visible=true; }
+
+    const palm = leftJointMeshes[9].position.clone();
+    s.velocity.subVectors(palm, s.prevPalm).multiplyScalar(40); s.prevPalm.copy(palm);
+
+    const fisting = isFist(leftJointMeshes);
+
+    if (fisting && !s.isFist) {
+        let best=null, bestDist=TELE_REACH;
+        physicsItems.forEach(item=>{
+            if (item.isDestroyed || item.isTelekinetic) return;
+            const d=palm.distanceTo(item.mesh.position);
+            if (d<bestDist){ bestDist=d; best=item; }
+        });
+        if (best) { s.teleTarget = best; best.isTelekinetic = true; }
+    }
+
+    if (!fisting && s.isFist) {
+        if (s.teleTarget) {
+            s.teleTarget.velocity.copy(s.velocity).multiplyScalar(0.6);
+            if (s.teleTarget.velocity.length()>1.5) s.teleTarget.wasThrown=true;
+            s.teleTarget.isTelekinetic=false; s.teleTarget=null;
+        }
+    }
+    s.isFist = fisting;
+
+    if (s.teleTarget && !s.teleTarget.isDestroyed) {
+        // Floating workspace offset anchor point in front of left hand context
+        const targetPos = palm.clone().add(new THREE.Vector3(-0.1, 0.35, -0.65));
+        s.teleTarget.mesh.position.lerp(targetPos, LERP_SPEED_HOVER);
+        s.teleTarget.velocity.set(0,0,0);
+        s.teleActive = true;
+    } else { s.teleActive = false; }
+}
+
+// ─── RIGHT HAND: Pull Telekinesis (Attract Directly to Palm via Fist) ────────
+function processRightHand(landmarks) {
+    const s = handState.Right;
+    for (let i=0;i<landmarks.length;i++) { rightJointMeshes[i].position.copy(lm2world(landmarks[i])); rightJointMeshes[i].visible=true; }
+
+    const palm = rightJointMeshes[9].position.clone();
+    s.velocity.subVectors(palm, s.prevPalm).multiplyScalar(40); s.prevPalm.copy(palm);
+
+    const fisting = isFist(rightJointMeshes);
+
+    if (fisting && !s.isFist) {
+        let best=null, bestDist=TELE_REACH;
+        physicsItems.forEach(item=>{
+            if (item.isDestroyed) return;
+            const d=palm.distanceTo(item.mesh.position);
+            if (d<bestDist){ bestDist=d; best=item; }
+        });
+        if (best) {
+            // Unbind left hand tracking if right hand forcefully pulls it
+            if(handState.Left.teleTarget === best) { handState.Left.teleTarget = null; handState.Left.teleActive = false; }
+            s.teleTarget = best; best.isTelekinetic = true;
+        }
+    }
+
+    if (!fisting && s.isFist) {
+        if (s.teleTarget) {
+            s.teleTarget.velocity.copy(s.velocity).multiplyScalar(0.7);
+            if (s.teleTarget.velocity.length()>1.5) s.teleTarget.wasThrown=true;
+            s.teleTarget.isTelekinetic=false; s.teleTarget=null;
+        }
+    }
+    s.isFist = fisting;
+
+    if (s.teleTarget && !s.teleTarget.isDestroyed) {
+        // Target flies directly to right palm tracking coordinate
+        const targetPos = palm.clone();
+        s.teleTarget.mesh.position.lerp(targetPos, LERP_SPEED_PULL);
+        s.teleTarget.velocity.set(0,0,0);
+        s.teleActive = true;
+    } else { s.teleActive = false; }
+}
+
+// ─── update independent telekinesis VFX ─────────────────────────────────────
+function updateTeleVFX(t) {
+    const sL = handState.Left;
+    const sR = handState.Right;
+
+    const leftOn  = sL.teleActive && sL.teleTarget && !sL.teleTarget.isDestroyed;
+    const rightOn = sR.teleActive && sR.teleTarget && !sR.teleTarget.isDestroyed;
+
+    teleBeamLeft.visible = teleGlowRingLeft.visible = leftOn;
+    leftParticles.forEach(p=>p.mesh.visible = leftOn);
+    if(leftOn) leftIndicatorEl.classList.add('on'); else leftIndicatorEl.classList.remove('on');
+
+    teleBeamRight.visible = teleGlowRingRight.visible = rightOn;
+    rightParticles.forEach(p=>p.mesh.visible = rightOn);
+    if(rightOn) rightIndicatorEl.classList.add('on'); else rightIndicatorEl.classList.remove('on');
+
+    if (leftOn) {
+        const palm = leftJointMeshes[9].position.clone();
+        const objPos = sL.teleTarget.mesh.position.clone();
+        teleBeamLeft.position.copy(palm); teleBeamLeft.lookAt(objPos);
+        teleBeamLeft.scale.set(1,1,palm.distanceTo(objPos));
+        teleGlowRingLeft.position.copy(objPos); teleGlowRingLeft.rotation.set(t*0.001, t*0.0015, 0);
+        leftParticles.forEach((p,i) => {
+            p.angle += p.speed * 0.012;
+            p.mesh.position.set(objPos.x+Math.cos(p.angle)*p.radius, objPos.y+0.05*Math.sin(t*0.004+i), objPos.z+Math.sin(p.angle)*p.radius);
+        });
+    }
+
+    if (rightOn) {
+        const palm = rightJointMeshes[9].position.clone();
+        const objPos = sR.teleTarget.mesh.position.clone();
+        teleBeamRight.position.copy(palm); teleBeamRight.lookAt(objPos);
+        teleBeamRight.scale.set(1,1,palm.distanceTo(objPos));
+        teleGlowRingRight.position.copy(objPos); teleGlowRingRight.rotation.set(t*0.002, t*0.001, 0);
+        rightParticles.forEach((p,i) => {
+            p.angle += p.speed * 0.015;
+            p.mesh.position.set(objPos.x+Math.cos(p.angle)*p.radius, objPos.y+0.05*Math.sin(t*0.005+i), objPos.z+Math.sin(p.angle)*p.radius);
+        });
+    }
+}
+
+function drawFallbackScreen(t) {
+    ctxProxy.fillStyle="#09090f"; ctxProxy.fillRect(0,0,512,288);
+    ctxProxy.strokeStyle="rgba(0,255,200,0.1)"; ctxProxy.lineWidth=1;
+    for(let i=0;i<512;i+=32){
+        ctxProxy.beginPath(); ctxProxy.moveTo(i,0); ctxProxy.lineTo(i,288); ctxProxy.stroke();
+        ctxProxy.beginPath(); ctxProxy.moveTo(0,i); ctxProxy.lineTo(512,i); ctxProxy.stroke();
+    }
+    ctxProxy.fillStyle="#00ffcc"; ctxProxy.font="bold 13px monospace";
+    ctxProxy.fillText("✊ LEFT FIST = REMOTE LIFT | ✊ RIGHT FIST = PULL TO PALM", 20, 55);
+    screenTexture.needsUpdate=true;
+}
+
+// ─── animate loop ────────────────────────────────────────────────────────────
+function animate() {
+    requestAnimationFrame(animate);
+    const now  = performance.now();
+    const dt   = Math.min(0.03, (now-lastFrameTime)/1000);
+    lastFrameTime = now;
+
+    if (useMatrixFallback) drawFallbackScreen(now);
+
+    for (let i=shardItems.length-1;i>=0;i--){
+        const sh=shardItems[i]; sh.lifespan-=dt;
+        if(sh.lifespan<=0){ scene.remove(sh.mesh); shardItems.splice(i,1); continue; }
+        if(sh.mesh.position.y>sh.baseHeight) sh.velocity.y+=-7*dt;
+        sh.mesh.position.addScaledVector(sh.velocity,dt);
+        if(sh.mesh.position.y<=sh.baseHeight){ sh.mesh.position.y=sh.baseHeight; sh.velocity.set(0,0,0); }
+    }
+
+    physicsItems.forEach(item=>{
+        if(item.isDestroyed||item.isHeld||item.isTelekinetic) return;
+        if(item.mesh.position.y>item.baseHeight) item.velocity.y+=-9.8*dt;
+        item.mesh.position.addScaledVector(item.velocity,dt);
+        if(item.mesh.position.y<=item.baseHeight){
+            item.mesh.position.y=item.baseHeight;
+            if(item.wasThrown&&item.velocity.length()>SHATTER_VEL){ shatter(item,item.velocity); return; }
+            item.wasThrown=false; item.velocity.set(0,0,0);
+        }
+    });
+
+    if (video.readyState===video.HAVE_ENOUGH_DATA && video.currentTime!==lastVideoTime) {
+        lastVideoTime=video.currentTime;
+        try {
+            const res=handLandmarker.detectForVideo(video,now);
+            leftJointMeshes.forEach(j=>j.visible=false); rightJointMeshes.forEach(j=>j.visible=false);
+            leftBoneLines.forEach(l=>l.visible=false); rightBoneLines.forEach(l=>l.visible=false);
+
+            if (res.landmarks?.length) {
+                for (let h=0;h<res.landmarks.length;h++){
+                    const side=res.handedness[h][0].categoryName;
+                    if(side==='Left')  processLeftHand(res.landmarks[h]);
+                    else               processRightHand(res.landmarks[h]);
+                }
+            }
+            updateBones(leftJointMeshes,  leftBoneLines); updateBones(rightJointMeshes, rightBoneLines);
+            updateForearm(leftArmAnchor,  leftJointMeshes[0],  leftForearmMesh);
+            updateForearm(rightArmAnchor, rightJointMeshes[0], rightForearmMesh);
+        } catch(e) {}
+    }
+
+    updateTeleVFX(now);
+    renderer.render(scene,camera);
+}
+
+init();
+</script>
+</body>
+</html>
